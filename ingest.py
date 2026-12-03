@@ -1,0 +1,57 @@
+import os
+import time
+import fitz
+import psycopg2
+from pgvector.psycopg2 import register_vector
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from google import genai
+from dotenv import load_dotenv
+
+load_dotenv()
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+def get_db_connection():
+    url = os.getenv("DATABASE_URL").strip().strip('"').strip("'")
+    for attempt in range(3):
+        try:
+            conn = psycopg2.connect(url, connect_timeout=15, sslmode="require")
+            register_vector(conn)
+            return conn
+        except psycopg2.OperationalError:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+def ingest_pdf(file_path: str, original_name: str):
+    doc = fitz.open(file_path)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
+    
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    total_chunks = 0
+    for page_num, page in enumerate(doc, start=1):
+        text = page.get_text()
+        if not text.strip():
+            continue
+        chunks = splitter.split_text(text)
+        
+        for chunk in chunks:
+            res = client.models.embed_content(
+                model="gemini-embedding-001",
+                contents=chunk,
+                config={"output_dimensionality": 768}
+            )
+            embedding = res.embeddings[0].values
+            
+            cur.execute(
+                "INSERT INTO document_chunks (file_name, page_number, content, embedding) VALUES (%s, %s, %s, %s)",
+                (original_name, page_num, chunk, str(embedding))
+            )
+            total_chunks += 1
+
+    conn.commit()
+    cur.close()
+    conn.close()
+    doc.close()
+    return total_chunks
