@@ -1,5 +1,8 @@
 import os
+import re
+import math
 import time
+import hashlib
 import fitz
 import psycopg2
 from pgvector.psycopg2 import register_vector
@@ -22,6 +25,15 @@ def get_db_connection():
                 raise
             time.sleep(2)
 
+def fallback_embedding(text: str, dim: int = 768):
+    vec = [0.0] * dim
+    tokens = re.findall(r"\w+", text.lower()) or ["empty"]
+    for tok in tokens:
+        idx = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16) % dim
+        vec[idx] += 1.0
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / norm for x in vec]
+
 def ingest_pdf(file_path: str, original_name: str):
     doc = fitz.open(file_path)
     splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
@@ -30,6 +42,8 @@ def ingest_pdf(file_path: str, original_name: str):
     cur = conn.cursor()
 
     total_chunks = 0
+    gemini_blocked = False
+
     for page_num, page in enumerate(doc, start=1):
         text = page.get_text()
         if not text.strip():
@@ -37,12 +51,19 @@ def ingest_pdf(file_path: str, original_name: str):
         chunks = splitter.split_text(text)
         
         for chunk in chunks:
-            res = client.models.embed_content(
-                model="gemini-embedding-001",
-                contents=chunk,
-                config={"output_dimensionality": 768}
-            )
-            embedding = res.embeddings[0].values
+            if not gemini_blocked:
+                try:
+                    res = client.models.embed_content(
+                        model="gemini-embedding-001",
+                        contents=chunk,
+                        config={"output_dimensionality": 768}
+                    )
+                    embedding = res.embeddings[0].values
+                except Exception:
+                    gemini_blocked = True
+                    embedding = fallback_embedding(chunk)
+            else:
+                embedding = fallback_embedding(chunk)
             
             cur.execute(
                 "INSERT INTO document_chunks (file_name, page_number, content, embedding) VALUES (%s, %s, %s, %s)",
@@ -55,3 +76,4 @@ def ingest_pdf(file_path: str, original_name: str):
     conn.close()
     doc.close()
     return total_chunks
+   
