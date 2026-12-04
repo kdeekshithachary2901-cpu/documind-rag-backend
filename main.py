@@ -97,8 +97,9 @@ def call_openrouter(prompt: str) -> str:
         raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render Environment.")
 
     models = [
+        "google/gemma-3-27b-it:free",
         "meta-llama/llama-3.3-70b-instruct:free",
-        "openrouter/free"
+        "mistralai/mistral-small-3.1-24b-instruct:free"
     ]
     last_error = "Unknown OpenRouter error"
 
@@ -115,7 +116,8 @@ def call_openrouter(prompt: str) -> str:
                 headers={
                     "Authorization": f"Bearer {openrouter_key}",
                     "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DocuMind-RAG/1.0",
+                    "Accept": "application/json",
+                    "User-Agent": "OpenAI/v1 PythonBindings/1.0",
                     "HTTP-Referer": "https://vercel.app",
                     "X-Title": "DocuMind AI"
                 },
@@ -123,12 +125,14 @@ def call_openrouter(prompt: str) -> str:
             )
             with urllib.request.urlopen(or_req, timeout=35) as resp:
                 or_data = json.loads(resp.read().decode("utf-8"))
-                return or_data["choices"][0]["message"]["content"]
+                if "choices" in or_data and or_data["choices"]:
+                    return or_data["choices"][0]["message"]["content"]
+                last_error = f"{model_name}: {or_data}"
         except urllib.error.HTTPError as he:
             body = he.read().decode("utf-8", errors="ignore")
-            last_error = f"HTTP {he.code}: {body}"
+            last_error = f"{model_name} HTTP {he.code}: {body[:200]}"
         except Exception as ex:
-            last_error = str(ex)
+            last_error = f"{model_name}: {str(ex)}"
 
     raise HTTPException(status_code=500, detail=f"OpenRouter failed: {last_error}")
 
