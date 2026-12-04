@@ -78,44 +78,76 @@ async def upload_document(file: UploadFile = File(...)):
 @app.post("/ask")
 async def ask_question(req: QueryRequest):
     try:
-        q_res = client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=req.question,
-            config={"output_dimensionality": 768}
-        )
-        query_embedding = q_res.embeddings[0].values
+        query_embedding = None
+        try:
+            q_res = client.models.embed_content(
+                model="gemini-embedding-001",
+                contents=req.question,
+                config={"output_dimensionality": 768}
+            )
+            query_embedding = q_res.embeddings[0].values
+        except Exception:
+            query_embedding = None
 
         conn = get_db_connection()
         cur = conn.cursor()
-        # Hybrid Search: Combines Vector Similarity + PostgreSQL Keyword Search (ts_rank)
-        cur.execute(
-            """
-            WITH vector_matches AS (
-                SELECT id, file_name, page_number, content,
-                       ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS v_rank
-                FROM document_chunks
-                LIMIT 10
-            ),
-            keyword_matches AS (
-                SELECT id, file_name, page_number, content,
-                       ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
-                FROM document_chunks
-                WHERE content_tsv @@ plainto_tsquery('english', %s)
-                LIMIT 10
+
+        if query_embedding is not None:
+            # Hybrid Search: Vector Similarity + PostgreSQL Keyword Search (ts_rank)
+            cur.execute(
+                """
+                WITH vector_matches AS (
+                    SELECT id, file_name, page_number, content,
+                           ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS v_rank
+                    FROM document_chunks
+                    LIMIT 10
+                ),
+                keyword_matches AS (
+                    SELECT id, file_name, page_number, content,
+                           ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
+                    FROM document_chunks
+                    WHERE content_tsv @@ plainto_tsquery('english', %s)
+                    LIMIT 10
+                )
+                SELECT 
+                    COALESCE(v.file_name, k.file_name) AS file_name,
+                    COALESCE(v.page_number, k.page_number) AS page_number,
+                    COALESCE(v.content, k.content) AS content,
+                    (COALESCE(1.0 / (60 + v.v_rank), 0.0) + COALESCE(1.0 / (60 + k.k_rank), 0.0)) AS rrf_score
+                FROM vector_matches v
+                FULL OUTER JOIN keyword_matches k ON v.id = k.id
+                ORDER BY rrf_score DESC
+                LIMIT 4;
+                """,
+                (str(query_embedding), req.question, req.question)
             )
-            SELECT 
-                COALESCE(v.file_name, k.file_name) AS file_name,
-                COALESCE(v.page_number, k.page_number) AS page_number,
-                COALESCE(v.content, k.content) AS content,
-                (COALESCE(1.0 / (60 + v.v_rank), 0.0) + COALESCE(1.0 / (60 + k.k_rank), 0.0)) AS rrf_score
-            FROM vector_matches v
-            FULL OUTER JOIN keyword_matches k ON v.id = k.id
-            ORDER BY rrf_score DESC
-            LIMIT 4;
-            """,
-            (str(query_embedding), req.question, req.question)
-        )
+        else:
+            # Fallback when Gemini embedding is geo-blocked: Keyword Search + Top Chunks
+            cur.execute(
+                """
+                WITH keyword_matches AS (
+                    SELECT id, file_name, page_number, content,
+                           ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
+                    FROM document_chunks
+                    WHERE content_tsv @@ plainto_tsquery('english', %s)
+                    LIMIT 4
+                )
+                SELECT file_name, page_number, content, (1.0 / (60 + k_rank)) AS rrf_score
+                FROM keyword_matches
+                ORDER BY rrf_score DESC
+                LIMIT 4;
+                """,
+                (req.question, req.question)
+            )
+
         rows = cur.fetchall()
+
+        if not rows:
+            cur.execute(
+                "SELECT file_name, page_number, content, 0.015 AS rrf_score FROM document_chunks ORDER BY id ASC LIMIT 6;"
+            )
+            rows = cur.fetchall()
+
         cur.close()
         conn.close()
 
@@ -130,12 +162,27 @@ Context:
 
 Question: {req.question}"""
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt
+        openrouter_key = os.getenv("OPENROUTER_API_KEY")
+        if not openrouter_key:
+            raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render Environment.")
+
+        or_req = urllib.request.Request(
+            "https://openrouter.ai",
+            data=json.dumps({
+                "model": "meta-llama/llama-3.3-70b-instruct:free",
+                "messages": [{"role": "user", "content": prompt}]
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {openrouter_key}",
+                "Content-Type": "application/json"
+            }
         )
+        with urllib.request.urlopen(or_req, timeout=30) as resp:
+            or_data = json.loads(resp.read().decode("utf-8"))
+            answer_text = or_data["choices"][0]["message"]["content"]
+
         return {
-            "answer": response.text,
+            "answer": answer_text,
             "sources": [
                 {"file": r[0], "page": r[1], "relevance_score": round(float(r[3]), 4), "snippet": r[2][:150] + "..."}
                 for r in rows
