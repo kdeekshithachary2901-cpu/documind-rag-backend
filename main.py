@@ -1,16 +1,15 @@
-import json, urllib.request
 import os
-import shutil
+import json
+import tempfile
 import traceback
+import urllib.request
+import urllib.error
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from google import genai
-from dotenv import load_dotenv
-from ingest import ingest_pdf, get_db_connection
+from ingest import ingest_pdf, get_db_connection, fallback_embedding, client
 
-load_dotenv()
-app = FastAPI(title="DocuMind Cloud RAG API")
+app = FastAPI(title="DocuMind Hybrid RAG Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,66 +19,122 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
 class QueryRequest(BaseModel):
     question: str
 
 @app.get("/")
-def health_check():
+def root():
     return {"status": "online", "service": "DocuMind Hybrid RAG Backend"}
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 @app.get("/documents")
 def list_documents():
-    """Returns a list of all uploaded PDFs and how many chunks each has."""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT file_name, COUNT(*) as total_chunks
-        FROM document_chunks
-        GROUP BY file_name
-        ORDER BY file_name;
-        """
-    )
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return {"documents": [{"file_name": r[0], "chunks": r[1]} for r in rows]}
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT file_name, COUNT(*) AS chunks
+            FROM document_chunks
+            GROUP BY file_name
+            ORDER BY MAX(id) DESC;
+        """)
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+        return {
+            "documents": [
+                {"file_name": r[0], "chunks": r[1]}
+                for r in rows
+            ]
+        }
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/documents/{file_name}")
 def delete_document(file_name: str):
-    """Deletes all chunks belonging to a specific PDF."""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM document_chunks WHERE file_name = %s;", (file_name,))
-    deleted_count = cur.rowcount
-    conn.commit()
-    cur.close()
-    conn.close()
-    return {"status": "deleted", "file_name": file_name, "chunks_removed": deleted_count}
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM document_chunks WHERE file_name = %s;", (file_name,))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return {"status": "deleted", "file_name": file_name}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
-    if not file.filename.endswith(".pdf"):
+async def upload_pdf(file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-    temp_path = f"temp_{file.filename}"
+    temp_path = None
     try:
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(await file.read())
+            temp_path = tmp.name
+
         chunks_created = ingest_pdf(temp_path, file.filename)
-        return {"status": "success", "filename": file.filename, "chunks_indexed": chunks_created}
+        return {
+            "status": "success",
+            "file_name": file.filename,
+            "chunks": chunks_created
+        }
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
-        if os.path.exists(temp_path):
+        if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
+
+def call_openrouter(prompt: str) -> str:
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not openrouter_key:
+        raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render Environment.")
+
+    models = [
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "openrouter/free"
+    ]
+    last_error = "Unknown OpenRouter error"
+
+    for model_name in models:
+        try:
+            req_data = json.dumps({
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}]
+            }).encode("utf-8")
+
+            or_req = urllib.request.Request(
+                "https://openrouter.ai",
+                data=req_data,
+                headers={
+                    "Authorization": f"Bearer {openrouter_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DocuMind-RAG/1.0",
+                    "HTTP-Referer": "https://vercel.app",
+                    "X-Title": "DocuMind AI"
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(or_req, timeout=35) as resp:
+                or_data = json.loads(resp.read().decode("utf-8"))
+                return or_data["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as he:
+            body = he.read().decode("utf-8", errors="ignore")
+            last_error = f"HTTP {he.code}: {body}"
+        except Exception as ex:
+            last_error = str(ex)
+
+    raise HTTPException(status_code=500, detail=f"OpenRouter failed: {last_error}")
 
 @app.post("/ask")
 async def ask_question(req: QueryRequest):
     try:
-        query_embedding = None
         try:
             q_res = client.models.embed_content(
                 model="gemini-embedding-001",
@@ -88,59 +143,38 @@ async def ask_question(req: QueryRequest):
             )
             query_embedding = q_res.embeddings[0].values
         except Exception:
-            query_embedding = None
+            query_embedding = fallback_embedding(req.question)
 
         conn = get_db_connection()
         cur = conn.cursor()
-
-        if query_embedding is not None:
-            # Hybrid Search: Vector Similarity + PostgreSQL Keyword Search (ts_rank)
-            cur.execute(
-                """
-                WITH vector_matches AS (
-                    SELECT id, file_name, page_number, content,
-                           ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS v_rank
-                    FROM document_chunks
-                    LIMIT 10
-                ),
-                keyword_matches AS (
-                    SELECT id, file_name, page_number, content,
-                           ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
-                    FROM document_chunks
-                    WHERE content_tsv @@ plainto_tsquery('english', %s)
-                    LIMIT 10
-                )
-                SELECT 
-                    COALESCE(v.file_name, k.file_name) AS file_name,
-                    COALESCE(v.page_number, k.page_number) AS page_number,
-                    COALESCE(v.content, k.content) AS content,
-                    (COALESCE(1.0 / (60 + v.v_rank), 0.0) + COALESCE(1.0 / (60 + k.k_rank), 0.0)) AS rrf_score
-                FROM vector_matches v
-                FULL OUTER JOIN keyword_matches k ON v.id = k.id
-                ORDER BY rrf_score DESC
-                LIMIT 4;
-                """,
-                (str(query_embedding), req.question, req.question)
+        # Hybrid Search: Vector Similarity + PostgreSQL Keyword Search (ts_rank)
+        cur.execute(
+            """
+            WITH vector_matches AS (
+                SELECT id, file_name, page_number, content,
+                       ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS v_rank
+                FROM document_chunks
+                LIMIT 10
+            ),
+            keyword_matches AS (
+                SELECT id, file_name, page_number, content,
+                       ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
+                FROM document_chunks
+                WHERE content_tsv @@ plainto_tsquery('english', %s)
+                LIMIT 10
             )
-        else:
-            # Fallback when Gemini embedding is geo-blocked: Keyword Search + Top Chunks
-            cur.execute(
-                """
-                WITH keyword_matches AS (
-                    SELECT id, file_name, page_number, content,
-                           ROW_NUMBER() OVER (ORDER BY ts_rank(content_tsv, plainto_tsquery('english', %s)) DESC) AS k_rank
-                    FROM document_chunks
-                    WHERE content_tsv @@ plainto_tsquery('english', %s)
-                    LIMIT 4
-                )
-                SELECT file_name, page_number, content, (1.0 / (60 + k_rank)) AS rrf_score
-                FROM keyword_matches
-                ORDER BY rrf_score DESC
-                LIMIT 4;
-                """,
-                (req.question, req.question)
-            )
-
+            SELECT 
+                COALESCE(v.file_name, k.file_name) AS file_name,
+                COALESCE(v.page_number, k.page_number) AS page_number,
+                COALESCE(v.content, k.content) AS content,
+                (COALESCE(1.0 / (60 + v.v_rank), 0.0) + COALESCE(1.0 / (60 + k.k_rank), 0.0)) AS rrf_score
+            FROM vector_matches v
+            FULL OUTER JOIN keyword_matches k ON v.id = k.id
+            ORDER BY rrf_score DESC
+            LIMIT 4;
+            """,
+            (str(query_embedding), req.question, req.question)
+        )
         rows = cur.fetchall()
 
         if not rows:
@@ -163,24 +197,7 @@ Context:
 
 Question: {req.question}"""
 
-        openrouter_key = os.getenv("OPENROUTER_API_KEY")
-        if not openrouter_key:
-            raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render Environment.")
-
-        or_req = urllib.request.Request(
-            "https://openrouter.ai",
-            data=json.dumps({
-                "model": "meta-llama/llama-3.3-70b-instruct:free",
-                "messages": [{"role": "user", "content": prompt}]
-            }).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {openrouter_key}",
-                "Content-Type": "application/json"
-            }
-        )
-        with urllib.request.urlopen(or_req, timeout=30) as resp:
-            or_data = json.loads(resp.read().decode("utf-8"))
-            answer_text = or_data["choices"][0]["message"]["content"]
+        answer_text = call_openrouter(prompt)
 
         return {
             "answer": answer_text,
@@ -189,6 +206,8 @@ Question: {req.question}"""
                 for r in rows
             ]
         }
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
